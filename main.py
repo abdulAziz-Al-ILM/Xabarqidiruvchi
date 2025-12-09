@@ -1,93 +1,197 @@
-# main.py
-
 import os
 import logging
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, CallbackContext
+from aiogram import Bot, Dispatcher, types, executor
+from aiogram.contrib.fsm_storage.memory import MemoryStorage
+from aiogram.dispatcher.filters.builtin import Command
+import sqlite3
 
-# Enable logging
-logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
-logger = logging.getLogger(__name__)
+# --- Konfiguratsiya ---
+API_TOKEN = os.environ.get('BOT_TOKEN')
+ADMIN_ID = os.environ.get('ADMIN_ID') # Bot monitoring xabarlarini yuboradigan admin ID si
 
-# Environment variables
-TOKEN = os.environ.get('TELEGRAM_TOKEN')
-ADMIN_ID = int(os.environ.get('ADMIN_ID'))  # Admin's user ID
+# Logging sozlamalari
+logging.basicConfig(level=logging.INFO)
 
-# Keywords storage (using a set for simplicity; persist if needed)
-keywords = set()
-KEYWORDS_FILE = 'keywords.txt'
+# Bot va Dispatcher obyektlarini yaratish
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher(bot, storage=MemoryStorage())
 
-# Load keywords from file if exists
-if os.path.exists(KEYWORDS_FILE):
-    with open(KEYWORDS_FILE, 'r') as f:
-        keywords = set(line.strip().lower() for line in f if line.strip())
+# --- Ma'lumotlar bazasi (DB) ---
+DB_NAME = 'monitor_words.db'
 
-def save_keywords():
-    with open(KEYWORDS_FILE, 'w') as f:
-        for kw in sorted(keywords):
-            f.write(kw + '\n')
+def init_db():
+    """Ma'lumotlar bazasini va 'words' jadvalini yaratadi."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS words (
+            id INTEGER PRIMARY KEY,
+            word TEXT UNIQUE NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
 
-async def start(update: Update, context: CallbackContext) -> None:
-    await update.message.reply_text('Bot ishga tushdi! Admin buyruqlar: /add <so\'z>, /list, /remove <so\'z>')
+def add_word_to_db(word):
+    """Yangi so'zni ma'lumotlar bazasiga qo'shadi."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    try:
+        cursor.execute("INSERT INTO words (word) VALUES (?)", (word.lower(),))
+        conn.commit()
+        return True
+    except sqlite3.IntegrityError:
+        return False  # So'z allaqachon mavjud
+    finally:
+        conn.close()
 
-async def add_keyword(update: Update, context: CallbackContext) -> None:
-    if update.message.from_user.id != ADMIN_ID:
+def get_all_words():
+    """Barcha maxsus so'zlarni oladi."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("SELECT word FROM words")
+    words = [row[0] for row in cursor.fetchall()]
+    conn.close()
+    return words
+
+def remove_word_from_db(word):
+    """So'zni ma'lumotlar bazasidan o'chiradi."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM words WHERE word = ?", (word.lower(),))
+    deleted_count = cursor.rowcount
+    conn.commit()
+    conn.close()
+    return deleted_count > 0
+
+# --- Admin Buyruqlari (Guruhda) ---
+
+@dp.message_handler(Command('start', prefixes=['/']))
+async def send_welcome(message: types.Message):
+    """/start buyrug'ini ushlaydi."""
+    await message.reply("Salom! Men guruhdagi maxsus so'zlarni kuzatuvchi botman. Faqat adminlar foydalana oladigan buyruqlar: /addword, /listwords, /delword.")
+
+@dp.message_handler(Command('addword', prefixes=['/']))
+async def add_word_command(message: types.Message):
+    """/addword <so'z> - Yangi maxsus so'z qo'shish."""
+    if str(message.from_user.id) != ADMIN_ID:
+        await message.reply("Kechirasiz, bu buyruq faqat bot admini uchun.")
         return
-    if not context.args:
-        await update.message.reply_text('So\'z kiriting: /add <so\'z>')
-        return
-    kw = ' '.join(context.args).lower()
-    keywords.add(kw)
-    save_keywords()
-    await update.message.reply_text(f'So\'z qo\'shildi: {kw}')
 
-async def list_keywords(update: Update, context: CallbackContext) -> None:
-    if update.message.from_user.id != ADMIN_ID:
+    args = message.get_args().strip()
+    if not args:
+        await message.reply("Qo'shiladigan so'zni kiriting. Format: `/addword <so'z>`")
         return
-    if not keywords:
-        await update.message.reply_text('Maxsus so\'zlar yo\'q.')
-        return
-    kw_list = '\n'.join(sorted(keywords))
-    await update.message.reply_text(f'Maxsus so\'zlar:\n{kw_list}')
 
-async def remove_keyword(update: Update, context: CallbackContext) -> None:
-    if update.message.from_user.id != ADMIN_ID:
-        return
-    if not context.args:
-        await update.message.reply_text('So\'z kiriting: /remove <so\'z>')
-        return
-    kw = ' '.join(context.args).lower()
-    if kw in keywords:
-        keywords.remove(kw)
-        save_keywords()
-        await update.message.reply_text(f'So\'z olib tashlandi: {kw}')
+    word_to_add = args.split()[0].lower() # Faqat birinchi so'zni olamiz
+    if add_word_to_db(word_to_add):
+        await message.reply(f"✅ Maxsus so'z qo'shildi: **{word_to_add}**")
     else:
-        await update.message.reply_text(f'So\'z topilmadi: {kw}')
+        await message.reply(f"❌ So'z allaqachon mavjud: **{word_to_add}**")
 
-async def monitor_message(update: Update, context: CallbackContext) -> None:
-    if update.message.from_user.id == ADMIN_ID:
-        return  # Ignore admin's messages
-    if update.message.chat.type not in ['group', 'supergroup']:
-        return  # Only monitor groups
+@dp.message_handler(Command('listwords', prefixes=['/']))
+async def list_words_command(message: types.Message):
+    """/listwords - Barcha maxsus so'zlar ro'yxatini ko'rish."""
+    if str(message.from_user.id) != ADMIN_ID:
+        await message.reply("Kechirasiz, bu buyruq faqat bot admini uchun.")
+        return
+
+    words = get_all_words()
+    if words:
+        word_list = "\n".join([f"* {w}" for w in words])
+        await message.reply(f"📝 **Kuzatilayotgan maxsus so'zlar ro'yxati:**\n\n{word_list}")
+    else:
+        await message.reply("Ro'yxat bo'sh. Hech qanday maxsus so'z kuzatilmayapti.")
+
+@dp.message_handler(Command('delword', prefixes=['/']))
+async def del_word_command(message: types.Message):
+    """/delword <so'z> - Maxsus so'zni o'chirish."""
+    if str(message.from_user.id) != ADMIN_ID:
+        await message.reply("Kechirasiz, bu buyruq faqat bot admini uchun.")
+        return
+
+    args = message.get_args().strip()
+    if not args:
+        await message.reply("O'chiriladigan so'zni kiriting. Format: `/delword <so'z>`")
+        return
+
+    word_to_remove = args.split()[0].lower()
+    if remove_word_from_db(word_to_remove):
+        await message.reply(f"🗑️ Maxsus so'z o'chirildi: **{word_to_remove}**")
+    else:
+        await message.reply(f"❌ So'z ro'yxatda mavjud emas: **{word_to_remove}**")
+
+
+# --- Xabarlarni Kuzatish Mantiqi (Guruhdagi har bir xabar uchun) ---
+
+@dp.message_handler(content_types=types.ContentType.TEXT)
+async def monitor_messages(message: types.Message):
+    """Guruhdagi har bir matnli xabarni tekshiradi."""
     
-    text = update.message.text.lower() if update.message.text else ''
-    for kw in keywords:
-        if kw in text:
-            user = update.message.from_user
-            msg = f"Keyword '{kw}' topildi!\nXabar: {update.message.text}\nFoydalanuvchi: @{user.username} (ID: {user.id})"
-            await context.bot.send_message(chat_id=ADMIN_ID, text=msg)
-            break  # Send only once per message if multiple keywords
+    # Guruhda ekanligiga ishonch hosil qilish
+    if message.chat.type in [types.ChatType.GROUP, types.ChatType.SUPERGROUP]:
+        
+        message_text = message.text.lower()
+        monitored_words = get_all_words()
+        
+        found_words = []
+        for word in monitored_words:
+            if word in message_text:
+                found_words.append(word)
+        
+        if found_words:
+            # So'z topildi, adminni xabardor qilish
+            
+            # Xabar muallifi ma'lumotlari
+            user = message.from_user
+            username = f"@{user.username}" if user.username else "mavjud emas"
+            full_name = user.full_name
+            user_id = user.id
+            
+            # Xabar yuborilgan guruh ma'lumotlari
+            chat_title = message.chat.title
+            
+            # Xabarni admin uchun formatlash
+            report_message = (
+                "🚨 **Maxsus so'z topildi!** 🚨\n\n"
+                f"**Guruh:** {chat_title}\n"
+                f"**Topilgan so'z(lar):** {', '.join(found_words)}\n"
+                f"**Yozuvchi:** [{full_name}](tg://user?id={user_id})\n"
+                f"**Username:** `{username}`\n"
+                f"**User ID:** `{user_id}`\n\n"
+                f"**Original xabar:**\n"
+                "> {message.text}"
+            )
 
-def main() -> None:
-    application = Application.builder().token(TOKEN).build()
+            try:
+                # Xabarni adminda yuborish
+                await bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=report_message,
+                    parse_mode=types.ParseMode.MARKDOWN,
+                    disable_web_page_preview=True
+                )
+                
+                # Agar admin xohlasa, original xabarga link ham yuborish mumkin
+                message_link = f"https://t.me/c/{str(message.chat.id)[4:]}/{message.message_id}"
+                await bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=f"[Original xabarga o'tish]({message_link})",
+                    parse_mode=types.ParseMode.MARKDOWN
+                )
+                
+            except Exception as e:
+                logging.error(f"Adminga xabar yuborishda xato: {e}")
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("add", add_keyword))
-    application.add_handler(CommandHandler("list", list_keywords))
-    application.add_handler(CommandHandler("remove", remove_keyword))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, monitor_message))
 
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+# --- Asosiy ishga tushirish qismi ---
 
 if __name__ == '__main__':
-    main()
+    if not API_TOKEN or not ADMIN_ID:
+        logging.error("BOT_TOKEN va ADMIN_ID muhit o'zgaruvchilari o'rnatilmagan.")
+    else:
+        init_db() # DB ni ishga tushirish
+        logging.info("Bot ishga tushirildi.")
+        # Botni ishga tushirish (uzoq so'rovlar rejimida)
+        executor.start_polling(dp, skip_updates=True)
+
